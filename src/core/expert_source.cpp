@@ -2555,6 +2555,21 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
 #endif
 }
 
+void FileExpertSource::release_page_cache() {
+#if defined(__linux__)
+    for (const Map& m : maps_) {
+        if (!m.closed && m.base != nullptr && m.bytes > 0)
+            (void) madvise((void*) m.base, (size_t) m.bytes, MADV_DONTNEED);
+        if (m.fd >= 0)
+            (void) posix_fadvise(m.fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    if (!unmapped_ && base_ != nullptr && mapped_bytes_ > 0)
+        (void) madvise((void*) base_, (size_t) mapped_bytes_, MADV_DONTNEED);
+    if (fd_ >= 0)
+        (void) posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+}
+
 bool FileExpertSource::drop_mapping(std::string& why) {
 #if defined(_WIN32)
     if (direct_.empty()) { why = "the reads are not unbuffered"; return false; }

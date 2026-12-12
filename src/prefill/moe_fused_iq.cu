@@ -1199,10 +1199,10 @@ native_h11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _F
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {
-            if (GU) return wrow + (s >> 2) * BS;
+            if (GU && WT != T_Q8_0) return wrow + (s >> 2) * BS;
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
-        auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+        auto sub = [&](int s) { return (GU && WT != T_Q8_0) ? 2 * (s & 3) + uj : uj; };
         // values 32 uj .. 32 uj + 31 of the stage for row ur, scaled, as FP16
         auto put = [&](const uint32_t (&raw)[raw_words(WT)], int buf) {
             uint32_t q[8];
@@ -1476,7 +1476,7 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT) || WT == T_Q6_K;           // [claude] q4pf: Q6_K's scale per 16 values
     // [claude] q4pf: the formats read a super-block at a time along K (gate/up; the K-quant downs of Qwen4's packs)
-    constexpr bool SB = GU || kq_sb(WT);
+    constexpr bool SB = (GU && WT != T_Q8_0) || kq_sb(WT);
     static_assert(!SB || KD % 256 == 0, "a super-block format along K needs whole super-blocks");
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     constexpr int TP = NT * kTileRows;                    // tokens of a work item
@@ -2092,8 +2092,8 @@ constexpr bool kKqDown = !strata::core::kFlashNextShape && D_ROWS_K % 256 == 0;
 bool kq_pair_shape(int gu_type, int d_type) {
 #if defined(__HIPCC__)
     if constexpr (!kKqDown) return false;
-    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_IQ4_XS;
-    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K;
+    const bool gu_ok = gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_Q6_K || gu_type == T_IQ4_XS || gu_type == T_Q8_0;
+    const bool d_ok = d_type == T_Q5_K || d_type == T_Q6_K || d_type == T_Q8_0;
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -2411,6 +2411,8 @@ void experts_native_f16(const Batch& b, const NativeGeom& g, int n_expert, int64
         case T_IQ3_S: STRATA_NH_GU(T_IQ3_S); break;
         case T_Q4_K: STRATA_NH_GU(T_Q4_K); break;
         case T_Q5_K: STRATA_NH_GU(T_Q5_K); break;
+        case T_Q6_K: STRATA_NH_GU(T_Q6_K); break;
+        case T_Q8_0: STRATA_NH_GU(T_Q8_0); break;
         default: STRATA_NH_GU(T_IQ4_XS); break;
     }
 #undef STRATA_NH_GU

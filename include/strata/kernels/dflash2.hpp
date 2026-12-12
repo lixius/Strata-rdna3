@@ -116,6 +116,9 @@ void df2_gemm_swiglu_quant(const Df2Mat& gate, const Df2Mat& up, const void* xq_
 void df2_gemm_qkv_norm_rope(const Df2Mat& q, const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, const float* gq, const float* gk,
                             const float* table, float* qo, float* ko, float eps, uint32_t* cnt, void* stream);
 /// The context's k, v (ncols columns) -> their y, then df2_kv_ring(k.y, v.y, gk, pos, table, kring, vring, slots, ncols, heads).  cnt: heads words.
+void df2_gemm_conv_rms_quant(const Df2Mat& m, const void* xq_in, const float* xd_in, int n_in, const float* dyn, int dyn_stride,
+                             const float* base, float* h, const float* gamma, float* xn, int H, int group, float eps,
+                             uint32_t* cnt, void* xq_out, float* xd_out, void* stream);
 void df2_gemm_kv_ring(const Df2Mat& k, const Df2Mat& v, const void* xq_in, const float* xd_in, int n_in, int ncols, const float* gk, const int32_t* pos,
                       const float* table, float* kring, float* vring, int slots, float eps, uint32_t* cnt, void* stream);
 #endif

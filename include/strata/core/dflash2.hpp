@@ -183,12 +183,18 @@ private:
     // is in the last kHighWindow positions of the session, when it reads all n_full_ rows (exec_full_, the same round's graphs)
     static constexpr int64_t kHighWindow = 512;
     static constexpr int32_t kSpecialFrom = 248044;   ///< Qwen4's control / added tokens (token_type != 1): the chat template's, not text
-    bool high(int64_t tok) const { return tok >= n_dvocab_ && tok < kSpecialFrom; }
-    int64_t n_full_ = 0;            ///< the whole head's rows when the prefix is in use (0: no prefix)
-    int64_t last_high_ = -1;        ///< the last session position whose token is >= n_dvocab_
-    bool use_full_ = false;         ///< recording / running the whole-head round
+    bool mid(int64_t tok) const { return n_mid_ > 0 && tok >= n_dvocab_ && tok < n_mid_; }
+    bool high(int64_t tok) const { return tok >= (n_mid_ > 0 ? n_mid_ : n_dvocab_) && tok < kSpecialFrom; }
+    int64_t n_mid_ = 0;             ///< Tier 1 (EN+Code+CJK) prefix rows (0: disabled)
+    int64_t n_full_ = 0;            ///< Tier 2 (whole head) rows when prefix tiers are in use (0: no prefix)
+    int64_t last_mid_ = -1;         ///< last session position with token in [n_dvocab_, n_mid_)
+    int64_t last_high_ = -1;        ///< last session position with token in [n_mid_, kSpecialFrom)
+    int tier_ = 0;                  ///< active tier: 0 = fast prefix (98K), 1 = CJK prefix (151K), 2 = full (248K)
+    bool use_full_ = false;         ///< recording / running the whole-head round (hs_* compatibility)
+    cudaGraphExec_t exec_mid_[kRows + 1] = {};
     cudaGraphExec_t exec_full_[kRows + 1] = {};
 public:
+    int64_t mid_rounds = 0;         ///< rounds that read the mid (CJK) head
     int64_t full_rounds = 0;        ///< rounds that read the whole head
 private:
 #endif

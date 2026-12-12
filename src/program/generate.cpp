@@ -5244,7 +5244,8 @@ int main(int argc, char** argv) {
     // [claude] loan-20261128: the drafter's prompt K/V batch rows (Prefill::mtp_kv_batch: the window + 64 before it), before any
     // bytes_needed / init: a compact TP region keeps room for that batch (bit-identical drafter K/V)
     strata::prefill::Prefill::set_mtp_rows(o.mtp.empty() ? 0 : o.mtp_window > 0 ? o.mtp_window + 64 : -1);
-    const bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    bool pf_borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+    bool auto_full_resident = false;
     // (#340: the estimate predates the streamed ring: from 1024-token chunks the prompt path also holds a ring of
     // whole expert blobs, which a split without borrowing sizes at 96 (Prefill::set_ring_override below) and books
     // here - without it a `--no-prefill-borrow` split filled the cards and the draft head no longer fit)
@@ -6019,7 +6020,26 @@ int main(int argc, char** argv) {
 #if __has_include("strata/core/geometry_selected.hpp")
             // [claude] q4ctx-20261208: and a tensor-parallel pair (kvt_ensure: each card's pools, from its own free VRAM,
             // prompt pool and cache)
-            const bool on = asked && (!multi_gpu || (o.tensor_parallel == 2 && split_at.size() == 1)) && o.kv_resident <= 0 &&
+            bool skip_kv_grow_full_vram = false;
+            {
+                const char* afr = std::getenv("STRATA_AUTO_FULL_RESIDENT");
+                const bool afr_on = !(afr != nullptr && afr[0] == '0');
+                if (asked && afr_on && !multi_gpu && !o.expert_profile.empty() && o.kv_resident <= 0 && o.batch == 0 && !remote) {
+                    const size_t fb_kv = strata::core::device_free_bytes();
+                    const auto& lay_kv = strata::kernels::cpu::expert_layout();
+                    uint64_t exp_b = 0;
+                    for (int64_t l = 0; l < g.n_layers; ++l)
+                        exp_b += (uint64_t) g.n_expert * (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay_kv.blob_bytes(l), 0);
+                    const uint64_t full_kv_b = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                    if (exp_b > 0 && fb_kv > exp_b + full_kv_b + (4500ull << 20)) {
+                        skip_kv_grow_full_vram = true;
+                        std::fprintf(stderr, "strata generate: full-resident 48GB plan: %.2f GiB free VRAM holds all experts (%.2f GiB) + full %lld-cell KV (%.2f GiB) + owned prefill -> keeping full KV resident (no donor stealing)\n",
+                                     (double) fb_kv / 1073741824.0, (double) exp_b / 1073741824.0,
+                                     (long long) o.max_context, (double) full_kv_b / 1073741824.0);
+                    }
+                }
+            }
+            const bool on = asked && !skip_kv_grow_full_vram && (!multi_gpu || (o.tensor_parallel == 2 && split_at.size() == 1)) && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             strata::core::vmm_available() &&
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
@@ -6876,6 +6896,38 @@ int main(int argc, char** argv) {
     }
     strata::core::ArenaExpertSource arena_src;
     strata::core::ExpertSource* srcp = nullptr;
+    {
+        const char* afr = std::getenv("STRATA_AUTO_FULL_RESIDENT");
+        const bool afr_on = !(afr != nullptr && afr[0] == '0');
+        if (afr_on && !multi_gpu && !o.expert_profile.empty() && o.prefill_chunk > 0 && o.shared_expert_arena.empty() &&
+            (o.expert_cache < 0 || (size_t) o.expert_cache >= (size_t) (g.n_layers * g.n_expert))) {
+            const size_t fb_fr = strata::core::device_free_bytes();
+            const auto& lay_fr = strata::kernels::cpu::expert_layout();
+            uint64_t exp_b = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                exp_b += (uint64_t) g.n_expert * (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) lay_fr.blob_bytes(l), 0);
+            // When 100% experts stay resident (lent = 0), ring_slots only needs 8 slots instead of 96!
+            strata::prefill::Prefill::set_ring_override(8);
+            const uint64_t owned_pf_b = strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, true) + (128ull << 20);
+            uint64_t extra_b = ((uint64_t) o.vram_reserve_mib << 20) + (640ull << 20);
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && native_head.loaded()) extra_b += (uint64_t) df2_head_bytes(native_head.row_bytes(), n_vocab);
+            if (use_df2 && o.serve) extra_b += (uint64_t) 2048 * (uint64_t) df2.tap_layers().size() * (uint64_t) g.n_embd * 4;
+#endif
+            if (exp_b > 0 && fb_fr >= exp_b + owned_pf_b + extra_b) {
+                pf_borrow = false;
+                o.no_prefill_borrow = true;
+                auto_full_resident = true;
+                if (!o.mmap_experts) o.mmap_experts = true;
+                std::fprintf(stderr, "strata generate: full-resident 48GB auto-plan: all %lld experts (%.2f GiB) + owned prefill workspace (%.2f GiB) fit in %.2f GiB free VRAM (%.2f GiB spare) -> zero-lend/zero-refill ON, host RAM arena skipped!\n",
+                             (long long) (g.n_layers * g.n_expert), (double) exp_b / 1073741824.0,
+                             (double) owned_pf_b / 1073741824.0, (double) fb_fr / 1073741824.0,
+                             (double) (fb_fr - exp_b - owned_pf_b - extra_b) / 1073741824.0);
+            } else {
+                strata::prefill::Prefill::set_ring_override(0);
+            }
+        }
+    }
     if (o.mmap_experts) {
         // FileExpertSource maps the pack's experts.bin: a canonical pack has it; a native (IQ) pack has it when
         // built with `tools/iq_pack.py --experts-bin` (the per-layer blob sizes of its layout, PR #121).  The low-RAM
@@ -7202,7 +7254,8 @@ int main(int argc, char** argv) {
     // and gives that cache the difference.  A recommendation to try, so it is not the default.
     auto owned_prefill_mib = [&]() -> int64_t {
         if (!(o.prefill_chunk > 0 && !pf_borrow)) return 0;
-        static const bool exact = [] { const char* v = std::getenv("STRATA_OWNED_PRICE"); return v != nullptr && std::string(v) == "exact"; }();
+        static const bool exact_env = [] { const char* v = std::getenv("STRATA_OWNED_PRICE"); return v != nullptr && std::string(v) == "exact"; }();
+        const bool exact = exact_env || auto_full_resident;
         if (!exact) return 160 + (o.prefill_chunk * 680) / 1024;
         const int64_t mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) + (1 << 20) - 1) >> 20;
         std::fprintf(stderr, "strata generate: STRATA_OWNED_PRICE=exact: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
@@ -7720,6 +7773,10 @@ int main(int argc, char** argv) {
                              "slot 0 verified\n",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
                      fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+        if (auto_full_resident && prefilled == g.n_layers * g.n_expert) {
+            src.release_page_cache();
+            std::fprintf(stderr, "strata generate: full-resident 48GB auto-plan: released host OS page cache for GGUF expert shards (RAM freed for PLE)\n");
+        }
         if (std::getenv("STRATA_VERIFY_COMPLEMENT") != nullptr) {
             // tests: the filled slots' checksum (each slot's blob read back and hashed, then the hashes in slot order)
             std::vector<std::pair<int32_t, int64_t>> sl;   // (slot, blob bytes)
