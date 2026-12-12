@@ -245,6 +245,10 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
+        } else if (t.dtype == "q4_0") {   // 18-byte Q4_0 blocks -> half-size tiled qs plane + tiled fp16 d plane
+            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
         } else if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: weight upload failed";
             return false;
@@ -456,7 +460,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     auto o = outs.begin();
     for (const char* name : names) {
         const Tensor& t = find(name);
-        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows};
+        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows, t.dtype == "q4_0"};
         if (n == 0) n_in = (int) t.cols;
         ++n;
     }
@@ -466,7 +470,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
 #if __has_include("strata/core/geometry_selected.hpp")
 kernels::Df2Mat Dflash2Drafter::mat(const std::string& name, float* out) const {
     const Tensor& t = find(name);
-    return kernels::Df2Mat{blob_ + t.off, out, (int) t.rows};
+    return kernels::Df2Mat{blob_ + t.off, out, (int) t.rows, t.dtype == "q4_0"};
 }
 #endif
 

@@ -2,6 +2,13 @@
 # One-click build & launch helper for Strata-rdna3 W7900D 48GB (gfx1100) optimized fork.
 set -euo pipefail
 
+# Pre-flight check: fresh Radeon Cloud PyTorch images may omit cmake / git / python regex
+for cmd in cmake git ninja; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "[preflight] Missing '$cmd' - please install via apt/pip (e.g. apt-get install -y git ninja-build && pip install cmake regex)"
+    fi
+done
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build-q4lite}"
 MODELS_DIR="${MODELS_DIR:-/root/models}"

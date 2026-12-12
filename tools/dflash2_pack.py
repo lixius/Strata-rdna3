@@ -80,7 +80,31 @@ def quant_q8_0(w):
     return out.tobytes()
 
 
-def pack(st_path, cfg_path, out_path, say=print):
+def quant_q4_0(w):
+    """w: float32 [rows, cols], cols % 32 == 0 -> bytes of rows * cols/32 blocks (fp16 d, 16 packed bytes).
+    Within each 16-element half-block h[0..15] (unsigned nibbles u = clip(round(x/d), -8, 7) + 8 in 0..15):
+      bytes[0..3] = u[0..3] | (u[4..7] << 4)   -> int2.x (low nibbles 0..3, high nibbles 4..7)
+      bytes[4..7] = u[8..11] | (u[12..15] << 4) -> int2.y (low nibbles 8..11, high nibbles 12..15)
+    Unpacks carry-free on GPU via ((nibble_bytes + 0x78787878) ^ 0x80808080)."""
+    rows, cols = w.shape
+    assert cols % 32 == 0
+    b = w.reshape(rows, cols // 32, 32)
+    amax = np.abs(b).max(axis=-1)
+    d = amax / 7.0
+    inv = np.where(d != 0, 1.0 / np.where(d == 0, 1, d), 0.0)
+    q = np.clip(np.rint(b * inv[..., None]), -8, 7).astype(np.int16)
+    u = (q + 8).astype(np.uint8)
+    out = np.empty((rows, cols // 32, 18), np.uint8)
+    out[..., :2] = d.astype(np.float16).view(np.uint8).reshape(rows, cols // 32, 2)
+    # First half (0..15) -> bytes 2..9; Second half (16..31) -> bytes 10..17
+    out[..., 2:6]   = u[..., 0:4]   | (u[..., 4:8]   << 4)
+    out[..., 6:10]  = u[..., 8:12]  | (u[..., 12:16] << 4)
+    out[..., 10:14] = u[..., 16:20] | (u[..., 20:24] << 4)
+    out[..., 14:18] = u[..., 24:28] | (u[..., 28:32] << 4)
+    return out.tobytes()
+
+
+def pack(st_path, cfg_path, out_path, say=print, use_q4=False):
     """Write the engine's runtime file for the drafter in `st_path` (+ its config.json). Returns the number of bytes written."""
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -96,7 +120,10 @@ def pack(st_path, cfg_path, out_path, say=print):
     def mat(name, new=None):
         w = load_tensor(f, name)
         assert w.ndim == 2
-        add(new or name, "q8_0", w.shape, quant_q8_0(w))
+        if use_q4:
+            add(new or name, "q4_0", w.shape, quant_q4_0(w))
+        else:
+            add(new or name, "q8_0", w.shape, quant_q8_0(w))
 
     def vec(name, new=None):
         w = load_tensor(f, name)
@@ -155,9 +182,11 @@ def pack(st_path, cfg_path, out_path, say=print):
 
 
 def main():
-    if len(sys.argv) < 4:
-        sys.exit(__doc__)
-    pack(*sys.argv[1:4])
+    use_q4 = "--q4" in sys.argv[1:]
+    argv = [a for a in sys.argv[1:] if a != "--q4"]
+    if len(argv) != 3:
+        sys.exit("usage: dflash2_pack.py [--q4] <model.safetensors> <config.json> <out.pack>")
+    pack(argv[0], argv[1], argv[2], use_q4=use_q4)
 
 
 if __name__ == "__main__":

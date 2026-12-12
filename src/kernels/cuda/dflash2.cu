@@ -642,7 +642,16 @@ void attention_qwen4(const float* q, const float* kring, const float* vring, con
 // 16 Q8 blocks) the group stores the 8 rows' 512 int8 one after the other (4 KB), so a warp that works on a group reads 4 KB contiguous per step
 // (lane = block * 2 + half: one 16-byte load per row).  The fp16 block scales follow all the int8 of the matrix, in the same tile order (8 rows x 16
 // blocks = 256 bytes a step).  Activations: x_q (int8 [col][n_in]) and x_d (float [col][n_in / 32]); a column's 512 bytes of a step are contiguous.
-struct Df2Seg { const int8_t* q; const __half* d; float* y; int n_out; int row0; };
+struct Df2Seg { const int8_t* q; const __half* d; float* y; int n_out; int row0; bool is_q4; };
+__device__ __forceinline__ int4 df2_unpack_q4(int2 p) {
+    const uint32_t ux = (uint32_t) p.x, uy = (uint32_t) p.y;
+    int4 w;
+    w.x = (int) ((((ux & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u));
+    w.y = (int) (((((ux >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u));
+    w.z = (int) ((((uy & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u));
+    w.w = (int) (((((uy >> 4) & 0x0f0f0f0fu) + 0x78787878u) ^ 0x80808080u));
+    return w;
+}
 struct Df2Segs { Df2Seg s[3]; int n; };
 
 template <int WARPS, bool COMPUTE, int UNR = 2>
@@ -656,6 +665,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
     const int row0 = row_g - sg.row0;
     const int nb = n_in / 32, steps = nb / 16;
     const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane;
+    const int2* wq4 = reinterpret_cast<const int2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1);
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
     float acc[R][8];
@@ -669,7 +679,7 @@ __global__ void __launch_bounds__(WARPS * 32) gemm8_kernel(Df2Segs segs, const i
         float dw[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            w[r] = wq[(size_t) st * 256 + r * 32];
+            w[r] = sg.is_q4 ? df2_unpack_q4(wq4[(size_t) st * 256 + r * 32]) : wq[(size_t) st * 256 + r * 32];
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
         if (!COMPUTE) {   // bench only: the same loads, almost no arithmetic
@@ -717,6 +727,7 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
                                             int ncols, float* vout) {
     const int nb = n_in / 32, steps = nb / 16;
     const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
+    const int2* wq4 = reinterpret_cast<const int2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
     float acc[R][8];
@@ -730,7 +741,7 @@ __device__ __forceinline__ void gemm_r_rows(const Df2Seg& sg, int row0, int sub,
         float dw[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            w[r] = wq[(size_t) st * 256 + r * 32];
+            w[r] = sg.is_q4 ? df2_unpack_q4(wq4[(size_t) st * 256 + r * 32]) : wq[(size_t) st * 256 + r * 32];
             dw[r] = __half2float(wd[(size_t) st * 128 + r * 16]);
         }
         float xs[8];
@@ -787,7 +798,6 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
                                              const float* __restrict__ xd, int ncols) {
     static_assert(STEPS % PF == 0, "gemm_rp_rows: whole prefetch groups");
     constexpr int n_in = STEPS * 512, nb = n_in / 32;
-    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
     float acc[R][8];
@@ -795,33 +805,72 @@ __device__ __forceinline__ void gemm_rp_rows(const Df2Seg& sg, int row0, int sub
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+    if (sg.is_q4) {
+        const int2* wq4 = reinterpret_cast<const int2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * 32;
 #pragma unroll 1
-    for (int s0 = 0; s0 < STEPS; s0 += PF) {
-        int4 w[PF][R];
-        float dw[PF][R];
+        for (int s0 = 0; s0 < STEPS; s0 += PF) {
+            int2 w4[PF][R];
+            float dw[PF][R];
 #pragma unroll
-        for (int p = 0; p < PF; ++p)
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                w[p][r] = wq[(size_t) (s0 + p) * 256 + r * 32];
-                dw[p][r] = __half2float(wd[(size_t) (s0 + p) * 128 + r * 16]);
-            }
-#pragma unroll
-        for (int p = 0; p < PF; ++p) {
-            const int st = s0 + p;
-            float xs[8];
-#pragma unroll
-            for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+            for (int p = 0; p < PF; ++p)
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    int isum = STRATA_DP4A(w[p][r].x, x.x, 0);
-                    isum = STRATA_DP4A(w[p][r].y, x.y, isum);
-                    isum = STRATA_DP4A(w[p][r].z, x.z, isum);
-                    isum = STRATA_DP4A(w[p][r].w, x.w, isum);
-                    acc[r][c] = fmaf(dw[p][r] * xs[c], (float) isum, acc[r][c]);
+                    w4[p][r] = wq4[(size_t) (s0 + p) * 256 + r * 32];
+                    dw[p][r] = __half2float(wd[(size_t) (s0 + p) * 128 + r * 16]);
+                }
+#pragma unroll
+            for (int p = 0; p < PF; ++p) {
+                const int st = s0 + p;
+                int4 w[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) w[r] = df2_unpack_q4(w4[p][r]);
+                float xs[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = STRATA_DP4A(w[r].x, x.x, 0);
+                        isum = STRATA_DP4A(w[r].y, x.y, isum);
+                        isum = STRATA_DP4A(w[r].z, x.z, isum);
+                        isum = STRATA_DP4A(w[r].w, x.w, isum);
+                        acc[r][c] = fmaf(dw[p][r] * xs[c], (float) isum, acc[r][c]);
+                    }
+                }
+            }
+        }
+    } else {
+        const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
+#pragma unroll 1
+        for (int s0 = 0; s0 < STEPS; s0 += PF) {
+            int4 w[PF][R];
+            float dw[PF][R];
+#pragma unroll
+            for (int p = 0; p < PF; ++p)
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    w[p][r] = wq[(size_t) (s0 + p) * 256 + r * 32];
+                    dw[p][r] = __half2float(wd[(size_t) (s0 + p) * 128 + r * 16]);
+                }
+#pragma unroll
+            for (int p = 0; p < PF; ++p) {
+                const int st = s0 + p;
+                float xs[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        int isum = STRATA_DP4A(w[p][r].x, x.x, 0);
+                        isum = STRATA_DP4A(w[p][r].y, x.y, isum);
+                        isum = STRATA_DP4A(w[p][r].z, x.z, isum);
+                        isum = STRATA_DP4A(w[p][r].w, x.w, isum);
+                        acc[r][c] = fmaf(dw[p][r] * xs[c], (float) isum, acc[r][c]);
+                    }
                 }
             }
         }
@@ -1023,6 +1072,22 @@ __global__ void q8_tile_kernel(const uint8_t* __restrict__ blocks, int8_t* __res
     dpl[(g * 8 * nb) + (int64_t) st * 128 + r * 16 + bi] = __ushort_as_half(dh);
     int8_t* o = qs + g * 8 * n_in + (int64_t) st * 4096 + r * 512 + bi * 32;
     for (int i = 0; i < 32; ++i) o[i] = (int8_t) src[2 + i];
+}
+
+// 18-byte Q4_0 blocks (fp16 d, 16 packed nibble bytes) -> half-size tiled qs plane (n_out * n_in / 2 bytes) and tiled fp16 d plane
+__global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __restrict__ qs, __half* __restrict__ dpl, int n_in, int64_t count) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= count) return;
+    const int nb = n_in / 32;
+    const int64_t row = b / nb;
+    const int blk = (int) (b % nb);
+    const int64_t g = row / 8;
+    const int r = (int) (row % 8), st = blk / 16, bi = blk % 16;
+    const uint8_t* src = blocks + b * 18;
+    const uint16_t dh = (uint16_t) src[0] | ((uint16_t) src[1] << 8);
+    dpl[(g * 8 * nb) + (int64_t) st * 128 + r * 16 + bi] = __ushort_as_half(dh);
+    uint8_t* o = qs + g * 8 * (n_in / 2) + (int64_t) st * 2048 + r * 256 + bi * 16;
+    for (int i = 0; i < 16; ++i) o[i] = src[2 + i];
 }
 
 // ---- top-16
@@ -1287,7 +1352,8 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     for (int i = 0; i < n; ++i) {
         if (mats[i].n_out % 16 != 0) throw std::invalid_argument("df2_gemm: n_out must be a multiple of 16");
         const int8_t* q = static_cast<const int8_t*>(mats[i].w);
-        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) mats[i].n_out * n_in), mats[i].y, mats[i].n_out, rows};
+        const size_t q_bytes = mats[i].is_q4 ? ((size_t) mats[i].n_out * n_in) / 2 : (size_t) mats[i].n_out * n_in;
+        segs.s[i] = Df2Seg{q, reinterpret_cast<const __half*>(q + q_bytes), mats[i].y, mats[i].n_out, rows, mats[i].is_q4};
         rows += mats[i].n_out;
     }
     segs.n = n;
@@ -1347,6 +1413,12 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     q8_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<int8_t*>(qs),
                                                                                       static_cast<__half*>(dpl), n_in, count);
     check("q8_tile");
+}
+
+void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) {
+    q4_tile_kernel<<<(unsigned) ((count + 255) / 256), 256, 0, (cudaStream_t) stream>>>(static_cast<const uint8_t*>(blocks), static_cast<uint8_t*>(qs),
+                                                                                      static_cast<__half*>(dpl), n_in, count);
+    check("q4_tile");
 }
 
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
@@ -1645,35 +1717,66 @@ __global__ void __launch_bounds__(128) gemm_rp_conv_res_kernel(Df2Seg sg, const 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wg = blockIdx.x * 4 + warp;
     const int row0 = (wg / 8) * 8, sub = wg % 8;
-    const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
     const __half* wd = sg.d + (size_t) row0 * nb + (lane >> 1) + sub * 16;
     const int4* xv = reinterpret_cast<const int4*>(xq) + lane;
     float acc[8];
 #pragma unroll
     for (int c = 0; c < 8; ++c) acc[c] = 0.0f;
+    if (sg.is_q4) {
+        const int2* wq4 = reinterpret_cast<const int2*>(sg.q + (size_t) row0 * (n_in / 2)) + lane + sub * 32;
 #pragma unroll 1
-    for (int s0 = 0; s0 < STEPS; s0 += PF) {
-        int4 w[PF];
-        float dw[PF];
+        for (int s0 = 0; s0 < STEPS; s0 += PF) {
+            int2 w4[PF];
+            float dw[PF];
 #pragma unroll
-        for (int p = 0; p < PF; ++p) {
-            w[p] = wq[(size_t) (s0 + p) * 256];
-            dw[p] = __half2float(wd[(size_t) (s0 + p) * 128]);
+            for (int p = 0; p < PF; ++p) {
+                w4[p] = wq4[(size_t) (s0 + p) * 256];
+                dw[p] = __half2float(wd[(size_t) (s0 + p) * 128]);
+            }
+#pragma unroll
+            for (int p = 0; p < PF; ++p) {
+                const int st = s0 + p;
+                const int4 wp = df2_unpack_q4(w4[p]);
+                float xs[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+                    int isum = STRATA_DP4A(wp.x, x.x, 0);
+                    isum = STRATA_DP4A(wp.y, x.y, isum);
+                    isum = STRATA_DP4A(wp.z, x.z, isum);
+                    isum = STRATA_DP4A(wp.w, x.w, isum);
+                    acc[c] = fmaf(dw[p] * xs[c], (float) isum, acc[c]);
+                }
+            }
         }
+    } else {
+        const int4* wq = reinterpret_cast<const int4*>(sg.q + (size_t) row0 * n_in) + lane + sub * 32;
+#pragma unroll 1
+        for (int s0 = 0; s0 < STEPS; s0 += PF) {
+            int4 w[PF];
+            float dw[PF];
 #pragma unroll
-        for (int p = 0; p < PF; ++p) {
-            const int st = s0 + p;
-            float xs[8];
+            for (int p = 0; p < PF; ++p) {
+                w[p] = wq[(size_t) (s0 + p) * 256];
+                dw[p] = __half2float(wd[(size_t) (s0 + p) * 128]);
+            }
 #pragma unroll
-            for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+            for (int p = 0; p < PF; ++p) {
+                const int st = s0 + p;
+                float xs[8];
 #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
-                int isum = STRATA_DP4A(w[p].x, x.x, 0);
-                isum = STRATA_DP4A(w[p].y, x.y, isum);
-                isum = STRATA_DP4A(w[p].z, x.z, isum);
-                isum = STRATA_DP4A(w[p].w, x.w, isum);
-                acc[c] = fmaf(dw[p] * xs[c], (float) isum, acc[c]);
+                for (int c = 0; c < 8; ++c) xs[c] = xd[(size_t) c * nb + st * 16 + (lane >> 1)];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int4 x = xv[(size_t) c * (n_in / 16) + st * 32];
+                    int isum = STRATA_DP4A(w[p].x, x.x, 0);
+                    isum = STRATA_DP4A(w[p].y, x.y, isum);
+                    isum = STRATA_DP4A(w[p].z, x.z, isum);
+                    isum = STRATA_DP4A(w[p].w, x.w, isum);
+                    acc[c] = fmaf(dw[p] * xs[c], (float) isum, acc[c]);
+                }
             }
         }
     }
@@ -1741,7 +1844,8 @@ __global__ void __launch_bounds__(1024) rms_quant_1024_kernel(const float* __res
 
 Df2Seg df2_seg(const Df2Mat& m, int n_in, int row0) {
     const int8_t* q = static_cast<const int8_t*>(m.w);
-    return Df2Seg{q, reinterpret_cast<const __half*>(q + (size_t) m.n_out * n_in), m.y, m.n_out, row0};
+    const size_t q_bytes = m.is_q4 ? ((size_t) m.n_out * n_in) / 2 : (size_t) m.n_out * n_in;
+    return Df2Seg{q, reinterpret_cast<const __half*>(q + q_bytes), m.y, m.n_out, row0, m.is_q4};
 }
 }  // namespace
 
